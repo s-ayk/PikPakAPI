@@ -44,6 +44,8 @@ class PikPakApi:
 
     PIKPAK_API_HOST = "api-drive.mypikpak.com"
     PIKPAK_USER_HOST = "user.mypikpak.com"
+    PIKPAK_DAV_HOST = "api-dav.mypikpak.com"
+    WEBDAV_SERVER_URL = "https://dav.pikpak.ai"
 
     def __init__(
         self,
@@ -88,6 +90,7 @@ class PikPakApi:
             else md5(f"{self.username}{self.password}".encode()).hexdigest()
         )
         self.captcha_token = None
+        self.webdav_credentials: Optional[Dict[str, Any]] = None
 
         httpx_client_args = httpx_client_args or {"timeout": 10}
         self.httpx_client = httpx.AsyncClient(**httpx_client_args)
@@ -995,4 +998,257 @@ class PikPakApi:
         result = await self._request_post(
             url=f"https://{self.PIKPAK_API_HOST}/drive/v1/share/restore", data=data
         )
+        return result
+
+    # ------------------------------------------------------------------
+    # WebDAV API-key management (management host: api-dav.mypikpak.com)
+    #
+    # The caller-facing WebDAV server URL returned in normalized dicts is
+    # ``https://dav.pikpak.ai`` (``WEBDAV_SERVER_URL``), which is distinct
+    # from the management host used for the calls below.  Revoke (and the
+    # other credential-scoped operations) identify an application by its
+    # ``username``/``password`` pair, not by ``id``.
+    #
+    # Caveat: shield acceptance of this client's ``captcha_sign`` meta is
+    # unproven until a live trial; verification for this change is via
+    # mocked tests only.
+    # ------------------------------------------------------------------
+
+    def _webdav_url(self, path: str) -> str:
+        return f"https://{self.PIKPAK_DAV_HOST}{path}"
+
+    def _normalize_webdav_application(
+        self, app: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        return {
+            **app,
+            "url": self.WEBDAV_SERVER_URL,
+            "name": app.get("application_name"),
+            "key_id": app.get("id"),
+            "raw": dict(app),
+        }
+
+    async def _webdav_request(
+        self,
+        method: str,
+        path: str,
+        data: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Run one WebDAV management request.  The captcha ``action`` is
+        derived as ``f"{method}:{path}"`` (mirroring the web client's
+        runtime derivation) and the token is obtained via the existing
+        ``captcha_init``/``captcha_sign`` plumbing.
+
+        Note: shield acceptance of this client's ``captcha_sign`` meta is
+        unproven until a live trial; mocked tests only for now.
+        """
+        url = self._webdav_url(path)
+        action = f"{method}:{path}"
+        result = await self.captcha_init(action=action)
+        token = result.get("captcha_token") if isinstance(result, dict) else None
+        if not token:
+            raise PikpakException("captcha_token get failed")
+        self.captcha_token = token
+        try:
+            if method == "GET":
+                return await self._request_get(url, params=params)
+            elif method == "POST":
+                return await self._request_post(url, data=data)
+            elif method == "PATCH":
+                return await self._request_patch(url, data=data)
+            elif method == "DELETE":
+                return await self._request_delete(url, data=data)
+            else:
+                raise PikpakException(f"unsupported webdav method: {method}")
+        finally:
+            self.captcha_token = None
+
+    async def list_webdav_keys(self) -> List[Dict[str, Any]]:
+        """
+        List existing WebDAV API keys/applications.
+
+        Each returned application dict is normalized with the
+        caller-facing ``url`` (``https://dav.pikpak.ai``), ``name``,
+        ``key_id`` and ``raw`` fields added.  The list response carries
+        ``username``/``password``, so callers can reconstruct credentials
+        for an existing key.
+        """
+        result = await self._webdav_request("GET", "/webdav/v1/applications")
+        apps = result.get("applications", []) if isinstance(result, dict) else []
+        return [self._normalize_webdav_application(a) for a in apps]
+
+    async def _create_webdav_application(self, name: str) -> Dict[str, Any]:
+        result = await self._webdav_request(
+            "POST", "/webdav/v1/application", data={"application_name": name}
+        )
+        normalized = self._normalize_webdav_application(result)
+        self.webdav_credentials = normalized
+        return normalized
+
+    async def create_webdav_key(
+        self, name: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Create a new WebDAV API key/application.
+
+        If ``name`` is None, the existing applications are listed first
+        and ``Client-{len(existing) + 1}`` is generated (mimicking the
+        web UI).  Returns the normalized application dict (including the
+        caller-facing ``url`` = ``https://dav.pikpak.ai``) and stores it
+        on ``self.webdav_credentials``.
+        """
+        if name is None:
+            existing = await self.list_webdav_keys()
+            name = f"Client-{len(existing) + 1}"
+        return await self._create_webdav_application(name)
+
+    async def ensure_webdav_key(
+        self, name: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Return an existing WebDAV key or create one, listing exactly once.
+
+        With ``name``: return the application with that
+        ``application_name`` if present, else create it with that name.
+        Without ``name``: return the first existing application if any,
+        else create an auto-named ``Client-{len + 1}`` key.  Sets
+        ``self.webdav_credentials`` to the returned dict.
+        """
+        apps = await self.list_webdav_keys()
+        if name is not None:
+            matched = next(
+                (a for a in apps if a.get("application_name") == name), None
+            )
+            if matched:
+                self.webdav_credentials = matched
+                return matched
+            return await self._create_webdav_application(name)
+        if apps:
+            self.webdav_credentials = apps[0]
+            return apps[0]
+        return await self._create_webdav_application(f"Client-{len(apps) + 1}")
+
+    async def revoke_webdav_key(
+        self, username: str, password: str
+    ) -> Dict[str, Any]:
+        """
+        Revoke a WebDAV API key, identified by its ``username``/``password``
+        pair (not by ``id``).  Returns the raw API result and clears
+        ``self.webdav_credentials`` if it matches the revoked pair.
+        """
+        result = await self._webdav_request(
+            "DELETE",
+            "/webdav/v1/application",
+            data={"username": username, "password": password},
+        )
+        if (
+            self.webdav_credentials
+            and self.webdav_credentials.get("username") == username
+            and self.webdav_credentials.get("password") == password
+        ):
+            self.webdav_credentials = None
+        return result
+
+    async def toggle_webdav_enable(self, enable: bool) -> Dict[str, Any]:
+        """
+        Toggle the account-level WebDAV enable switch.  Returns the raw
+        API result.
+        """
+        result = await self._webdav_request(
+            "POST", "/webdav/v1/toggle-enable", data={"enable": enable}
+        )
+        return result
+
+    async def renew_webdav_key_password(
+        self, username: str, password: str
+    ) -> Dict[str, Any]:
+        """
+        Regenerate the password for the application identified by its
+        ``username``/``password`` pair.  If the result is
+        application-shaped it is returned normalized (and stored on
+        ``self.webdav_credentials`` when that held the old pair);
+        otherwise the raw result is returned.
+        """
+        result = await self._webdav_request(
+            "POST",
+            "/webdav/v1/renew-password",
+            data={"username": username, "password": password},
+        )
+        if (
+            isinstance(result, dict)
+            and "username" in result
+            and "password" in result
+        ):
+            normalized = self._normalize_webdav_application(result)
+            if (
+                self.webdav_credentials
+                and self.webdav_credentials.get("username") == username
+                and self.webdav_credentials.get("password") == password
+            ):
+                self.webdav_credentials = normalized
+            return normalized
+        return result
+
+    async def update_webdav_key(
+        self,
+        username: str,
+        password: str,
+        application_name: Optional[str] = None,
+        max_entries_in_response: Optional[int] = None,
+        optimized_for_media_play: Optional[int] = None,
+        read_only: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Update configurable properties of the application identified by
+        its ``username``/``password`` pair, via ``modify_props`` holding
+        only the fields explicitly provided (bool flag values are
+        normalized with ``int(v)``).  Raises ``PikpakException`` before
+        any request if no field is provided.  An application-shaped
+        result is returned normalized (updating
+        ``self.webdav_credentials`` if it matched the old pair);
+        otherwise the raw result is returned.
+        """
+        modify_props: Dict[str, Any] = {}
+        if application_name is not None:
+            modify_props["application_name"] = application_name
+        if max_entries_in_response is not None:
+            modify_props["max_entries_in_response"] = max_entries_in_response
+        if optimized_for_media_play is not None:
+            modify_props["optimized_for_media_play"] = (
+                int(optimized_for_media_play)
+                if isinstance(optimized_for_media_play, bool)
+                else optimized_for_media_play
+            )
+        if read_only is not None:
+            modify_props["read_only"] = (
+                int(read_only) if isinstance(read_only, bool) else read_only
+            )
+        if not modify_props:
+            raise PikpakException(
+                "nothing to update: provide at least one field to modify"
+            )
+        result = await self._webdav_request(
+            "PATCH",
+            "/webdav/v1/application",
+            data={
+                "username": username,
+                "password": password,
+                "modify_props": modify_props,
+            },
+        )
+        if (
+            isinstance(result, dict)
+            and "username" in result
+            and "password" in result
+        ):
+            normalized = self._normalize_webdav_application(result)
+            if (
+                self.webdav_credentials
+                and self.webdav_credentials.get("username") == username
+                and self.webdav_credentials.get("password") == password
+            ):
+                self.webdav_credentials = normalized
+            return normalized
         return result
